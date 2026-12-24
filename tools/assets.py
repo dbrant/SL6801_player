@@ -1,12 +1,13 @@
-"""Unpack / repack the user-editable assets of the yp3_2.0.43 SL6801 firmware.
+"""Unpack / repack the user-editable assets of yp3_ SL6801 firmwares.
 
   unpack <firmware.bin> <workdir>
       Writes images/*.png, strings.json, fonts/*.png + fonts/*.json, tone/*.mp3 and manifest.json.
   pack <firmware.bin> <workdir> <out.bin>
       Applies whatever was edited in <workdir> to a copy of <firmware.bin>, fixes all checksums.
 
-Changed or grown data is written to the free flash area after the TONE partition, which is
-memory-mapped at 0xC00000 + offset like the rest of the flash.
+Addresses that differ between firmware builds (.data, string tables, fonts) are found by structure.
+Changed or grown data is written to the free flash area after the last partition before PSMP, which
+is memory-mapped at 0xC00000 + offset like the rest of the flash.
 """
 import argparse
 import hashlib
@@ -23,31 +24,81 @@ from slfw import Image, crc16  # noqa: E402
 from find_lv_images import scan as scan_images, CF_NAMES  # noqa: E402
 
 FLASH = 0x00C00000
-# .data load image in flash and its run address in RAM (from the startup copy table).
-DATA_FLASH, DATA_RAM, DATA_RAM_END = 0x39470, 0x80CC40, 0x81AAEC
-STR_TABLE, STR_COUNT, LANGS = 0x53154, 219, 10
 LANG_CODES = {"Deutsch": "de", "English": "en", "Français": "fr", "Italiano": "it", "日本語": "ja",
-              "nederlands": "nl", "Polski": "pl", "Português": "pt", "Română": "ro", "Español": "es"}
-STD_GET_GLYPH_DSC = 0xD374ED  # lv_font_get_glyph_dsc_fmt_txt in this build
+              "nederlands": "nl", "Nederlands": "nl", "Polski": "pl", "Português": "pt", "Română": "ro",
+              "Español": "es", "中文": "zh", "русск": "ru"}
 CHROMA = 0x07E0  # LV_COLOR_CHROMA_KEY (pure green)
-UI_FONT = "font_464b0"  # 1bpp 12px font used for all translated UI text
 
 
 def u32(d, o):
     return struct.unpack_from("<I", d, o)[0]
 
 
-def ptr_to_off(p):
-    """Map a runtime address to a flash offset (flash XIP or .data load image)."""
-    if FLASH <= p < FLASH + 0x200000:
-        return p - FLASH
-    if DATA_RAM <= p < DATA_RAM_END:
-        return p - DATA_RAM + DATA_FLASH
-    return None
+class Layout:
+    """Addresses that depend on the firmware build."""
 
+    def __init__(self, d):
+        img = Image(d)
+        firm = img.part("FIRM")
+        self.firm, self.firm_end = firm["off"], firm["off"] + firm["size"]
+        self.flash_end = img.part("PSMP")["off"]
+        self.data_flash, self.data_ram, self.data_ram_end = img.data_segment()
+        self.str_table, self.str_count, self.langs = self._find_strings(d)
 
-def off_to_ram(o):
-    return o - DATA_FLASH + DATA_RAM
+    def ptr_to_off(self, p):
+        """Map a runtime address to a flash offset (flash XIP or .data load image)."""
+        if FLASH <= p < FLASH + self.flash_end:
+            return p - FLASH
+        if self.data_ram <= p < self.data_ram_end:
+            return p - self.data_ram + self.data_flash
+        return None
+
+    def off_to_ptr(self, o):
+        """Map a FIRM flash offset to the address the code uses for it."""
+        if self.data_flash <= o < self.data_flash + self.data_ram_end - self.data_ram:
+            return o - self.data_flash + self.data_ram
+        return FLASH + o
+
+    def is_flash(self, p):
+        return FLASH + self.firm <= p < FLASH + self.flash_end
+
+    def _find_strings(self, d):
+        """Return (offset, strings per language, languages) of the UI string tables.
+
+        The tables are consecutive, one per language, each starting with the language's name. They
+        are found through an array with a pointer to each table, in any order.
+        """
+        found = set()
+        o = self.firm
+        while o < self.firm_end - 12:
+            ptrs = []
+            for q in range(o, min(o + 4 * 32, self.firm_end - 3), 4):
+                p = u32(d, q)
+                if p & 3 or p in ptrs or self.ptr_to_off(p) is None:
+                    break
+                ptrs.append(p)
+            for n in range(len(ptrs), 2, -1):
+                s = sorted(ptrs[:n])
+                stride = s[1] - s[0]
+                if stride >= 4 * 50 and all(b - a == stride for a, b in zip(s, s[1:])):
+                    tables = [self.ptr_to_off(p) for p in s]
+                    if all(self._is_text(d, u32(d, t)) for t in tables):
+                        found.add((tables[0], stride // 4, n))
+                        o += 4 * (n - 1)
+                        break
+            o += 4
+        if len(found) != 1:
+            raise SystemExit(f"expected one set of UI string tables, found {len(found)}")
+        return found.pop()
+
+    def _is_text(self, d, p):
+        o = self.ptr_to_off(p)
+        if o is None or not d[o]:
+            return False
+        try:
+            return cstr(d, o).decode("utf-8").isprintable()
+        except UnicodeDecodeError:
+            return False
 
 
 def cstr(d, o):
@@ -133,50 +184,60 @@ def find_images(d):
 
 # ---------------------------------------------------------------- strings
 
-def read_strings(d):
+def read_strings(d, lay):
     table = []
-    for lang in range(LANGS):
+    for lang in range(lay.langs):
         row = []
-        for i in range(STR_COUNT):
-            p = u32(d, STR_TABLE + 4 * (lang * STR_COUNT + i))
-            row.append(None if p == 0 else cstr(d, ptr_to_off(p)).decode("utf-8"))
+        for i in range(lay.str_count):
+            p = u32(d, lay.str_table + 4 * (lang * lay.str_count + i))
+            row.append(None if p == 0 else cstr(d, lay.ptr_to_off(p)).decode("utf-8"))
         table.append(row)
-    codes = [LANG_CODES[row[0]] for row in table]
+    codes = [LANG_CODES.get(row[0], row[0]) for row in table]
     return codes, table
 
 
 # ---------------------------------------------------------------- fonts
 
-def find_fonts(d):
-    """Find font descriptors (lv_font_fmt_txt_dsc_t) and the lv_font_t that use them."""
+def find_fonts(d, lay):
+    """Find font descriptors (lv_font_fmt_txt_dsc_t) of "sl" fonts and the lv_font_t that use them.
+
+    "sl" fonts have one cmap whose unicode_list holds absolute codepoints. Standard LVGL fonts, with
+    codepoints relative to range_start, are skipped.
+    """
     fonts = []
-    lo, hi = FLASH + 0xE000, FLASH + 0x1FC000
+    is_flash = lay.is_flash
+    refs = {}
+    for o in range(lay.firm, lay.firm_end - 3, 4):
+        refs.setdefault(u32(d, o), []).append(o)
 
-    def is_flash(p):
-        return lo <= p < hi
-
-    for o in range(0xE000, 0x182270 - 28, 4):
+    for o in range(lay.firm, lay.firm_end - 28, 4):
         gb, gd, cm, kd, _ks, bits, cache = struct.unpack_from("<IIIIHHI", d, o)
         if not (is_flash(gb) and is_flash(gd) and is_flash(cm) and (kd == 0 or is_flash(kd))):
             continue
         cmap_num, bpp = bits & 0x1FF, (bits >> 9) & 0xF
-        if cmap_num != 1 or bpp not in (1, 2, 4, 8) or not (0x800000 <= cache < 0x870000):
+        if cmap_num != 1 or bpp not in (1, 2, 4, 8) or not (0x800000 <= cache < 0x880000):
             continue
-        in_data = DATA_FLASH <= o < DATA_FLASH + (DATA_RAM_END - DATA_RAM)
-        dsc_addr = off_to_ram(o) if in_data else FLASH + o
-        users = [f for f in range(0xE000, 0x182270 - 0x18, 4) if u32(d, f + 16) == dsc_addr
-                 and u32(d, f) & 1 and is_flash(u32(d, f))]
+        rs, rl, gs, ul, gl, ll, ctype = struct.unpack_from("<IHHIIHB", d, cm - FLASH)
+        if not (ll and is_flash(ul) and struct.unpack_from("<H", d, ul - FLASH)[0] == rs):
+            continue
+        users = [r - 16 for r in refs.get(lay.off_to_ptr(o), ())
+                 if r - 16 >= lay.firm and u32(d, r - 16) & 1 and is_flash(u32(d, r - 16))]
         if not users:
             continue
         fo = users[0]
-        kind = "lvgl" if u32(d, fo) == STD_GET_GLYPH_DSC else "sl"
-        rs, rl, gs, ul, gl, ll, ctype = struct.unpack_from("<IHHIIHB", d, cm - FLASH)
         line_h, base = struct.unpack_from("<hh", d, fo + 8)
-        fonts.append(dict(name=f"font_{o:05x}", dsc=o, font=fo, kind=kind, bpp=bpp,
-                          line_height=line_h, base_line=base, cmap=cm - FLASH, cache=ptr_to_off(cache),
+        fonts.append(dict(name=f"font_{o:05x}", dsc=o, font=fo, kind="sl", bpp=bpp,
+                          line_height=line_h, base_line=base, cmap=cm - FLASH, cache=lay.ptr_to_off(cache),
                           range_start=rs, range_length=rl, glyph_id_start=gs, unicode_list=ul,
                           list_length=ll, cmap_type=ctype, bitmaps=gb - FLASH, glyph_dsc=gd - FLASH))
-    return [f for f in fonts if f["kind"] == "sl"]
+    return fonts
+
+
+def ui_font_name(d, fonts, table):
+    """Return the name of the font for translated UI text: the one with most of the strings' characters."""
+    used = {ord(c) for row in table for s in row if s for c in s}
+    best = max(fonts, key=lambda f: len(used & font_glyphs(d, f).keys()), default=None)
+    return best and best["name"]
 
 
 def font_glyphs(d, f):
@@ -273,6 +334,7 @@ def font_baseline(glyphs):
 def cmd_unpack(fw, work):
     d = bytearray(open(fw, "rb").read())
     img = Image(d)
+    lay = Layout(d)
     for sub in ("images", "fonts", "tone"):
         os.makedirs(os.path.join(work, sub), exist_ok=True)
     manifest = dict(firmware=os.path.abspath(fw), firmware_sha256=hashlib.sha256(d).hexdigest(),
@@ -284,18 +346,20 @@ def cmd_unpack(fw, work):
         im.save(os.path.join(work, "images", name + ".png"))
         manifest["images"][name] = dict(r, cf_name=CF_NAMES[r["cf"]], hash=pixels_hash(im))
 
-    codes, table = read_strings(d)
-    entries = [dict(id=i, **{codes[l]: table[l][i] for l in range(LANGS)}) for i in range(STR_COUNT)]
+    codes, table = read_strings(d, lay)
+    entries = [dict(id=i, **{codes[l]: table[l][i] for l in range(lay.langs)}) for i in range(lay.str_count)]
     with open(os.path.join(work, "strings.json"), "w", encoding="utf-8") as f:
         json.dump(dict(languages=codes, strings=entries), f, ensure_ascii=False, indent=1)
 
-    for fnt in find_fonts(d):
+    fonts = find_fonts(d, lay)
+    ui_font = ui_font_name(d, fonts, table)
+    for fnt in fonts:
         name = fnt["name"]
         glyphs = font_glyphs(d, fnt)
         font_sheet(d, fnt, os.path.join(work, "fonts", name + ".png"))
         cfg = dict(_info=dict(bpp=fnt["bpp"], glyphs=len(glyphs), line_height=fnt["line_height"],
                               base_line=fnt["base_line"], baseline_ofs=font_baseline(glyphs),
-                              ui_font=name == UI_FONT),
+                              ui_font=name == ui_font),
                    chars="".join(chr(c) for c in sorted(glyphs) if c >= 0x20),
                    rebuild=None)
         with open(os.path.join(work, "fonts", name + ".json"), "w", encoding="utf-8") as f:
@@ -309,7 +373,7 @@ def cmd_unpack(fw, work):
 
     with open(os.path.join(work, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
-    print(f"unpacked {len(manifest['images'])} images, {STR_COUNT}x{LANGS} strings, "
+    print(f"unpacked {len(manifest['images'])} images, {lay.str_count}x{lay.langs} strings, "
           f"{len(manifest['fonts'])} fonts, {len(manifest['tone'])} tone(s) to {work}")
 
 
@@ -324,6 +388,8 @@ class Allocator:
         if self.pos + len(data) > self.end:
             raise SystemExit(f"out of free flash space ({len(data)} bytes needed)")
         o = self.pos
+        if any(b != 0xFF for b in self.d[o:o + len(data)]):
+            raise SystemExit(f"flash at {o:#x} is not empty")
         self.d[o:o + len(data)] = data
         self.pos += len(data)
         return o
@@ -403,7 +469,8 @@ def apply_app(d, orig, app_json, free_start, free_end, log):
         hw1, hw2 = struct.unpack_from("<HH", orig, o)
         cur = decode_bl(hw1, hw2, at)
         if cur is None or cur[0] != "bl" or (p.get("expect") and cur[1] != int(p["expect"], 16)):
-            raise SystemExit(f"unexpected instruction at {at:#x}: {orig[o:o + 4].hex()}")
+            raise SystemExit(f"unexpected instruction at {at:#x}: {orig[o:o + 4].hex()} "
+                             "(was the app built for this firmware?)")
         d[o:o + 4] = encode_bl(at, target)
         log(f"  bl at {at:#x}: {cur[1]:#x} -> {p['symbol']} ({target:#x})")
     return off
@@ -417,15 +484,16 @@ def cmd_pack(fw, work, out, app_json=None):
     if hashlib.sha256(d).hexdigest() != man["firmware_sha256"]:
         raise SystemExit("firmware does not match the one this workdir was unpacked from")
     orig = bytes(d)
+    lay = Layout(orig)
     log = print
     changes = 0
 
     # TONE first: it may grow and push the start of the free area.
-    tone_part = img.part("TONE")
     for name, info in man["tone"].items():
         data = open(os.path.join(work, "tone", name), "rb").read()
         if hashlib.sha256(data).hexdigest() == info["sha256"]:
             continue
+        tone_part = img.part("TONE")
         p = tone_part["off"]
         free_end = img.part("PSMP")["off"]
         if p + 0x400 + len(data) > free_end:
@@ -436,16 +504,14 @@ def cmd_pack(fw, work, out, app_json=None):
         struct.pack_into("<I", d, tone_part["crc_off"] - 4, 0x400 + len(data))
         log(f"tone {name}: {info['size']} -> {len(data)} bytes")
         changes += 1
-    tone_part = img.part("TONE")
-    start = (tone_part["off"] + tone_part["size"] + 0xFFF) // 0x1000 * 0x1000
-    end = img.part("PSMP")["off"]
+    start, end = img.free_area()
     if app_json:
         end = apply_app(d, orig, app_json, start, end, log)
         changes += 1
     alloc = Allocator(d, start, end)
 
     # Strings
-    codes, table = read_strings(orig)
+    codes, table = read_strings(orig, lay)
     with open(os.path.join(work, "strings.json"), encoding="utf-8") as f:
         sj = json.load(f)
     new_strs = {}
@@ -457,7 +523,7 @@ def cmd_pack(fw, work, out, app_json=None):
                 used_chars |= {ord(c) for c in s}
             if s == table[l][e["id"]]:
                 continue
-            slot = STR_TABLE + 4 * (l * STR_COUNT + e["id"])
+            slot = lay.str_table + 4 * (l * lay.str_count + e["id"])
             if s is None:
                 struct.pack_into("<I", d, slot, 0)
             else:
@@ -486,18 +552,18 @@ def cmd_pack(fw, work, out, app_json=None):
 
     # Fonts
     font_chars = {}
+    ui_font = ui_font_name(orig, man["fonts"].values(), table)
     for name, fnt in man["fonts"].items():
         with open(os.path.join(work, "fonts", name + ".json"), encoding="utf-8") as f:
             cfg = json.load(f)
         if cfg.get("rebuild"):
-            extra = used_chars if name == UI_FONT and cfg["rebuild"].get("include_strings", True) else set()
+            extra = used_chars if name == ui_font and cfg["rebuild"].get("include_strings", True) else set()
             font_chars[name] = build_font(d, fnt, cfg, alloc, extra, log)
             changes += 1
         else:
             font_chars[name] = set(font_glyphs(orig, fnt))
 
-    ui = font_chars.get(UI_FONT, set())
-    missing = sorted(c for c in used_chars if c not in ui and c >= 0x20)
+    missing = sorted(c for c in used_chars if c >= 0x20 and c not in font_chars[ui_font]) if ui_font else []
     if missing:
         log(f"note: {len(missing)} characters used in strings have no glyph in the UI font: "
             + "".join(chr(c) for c in missing[:60]))
@@ -523,7 +589,9 @@ def cmd_pack(fw, work, out, app_json=None):
 def cmd_preview(fw, font_name, texts, out, scale=3):
     """Draw text lines with a font from a (packed) image, placing glyphs the way lv_draw_letter does."""
     d = open(fw, "rb").read()
-    fnt = next(f for f in find_fonts(d) if f["name"] == font_name)
+    fnt = next((f for f in find_fonts(d, Layout(d)) if f["name"] == font_name), None)
+    if fnt is None:
+        raise SystemExit(f"no font named {font_name}")
     glyphs = font_glyphs(d, fnt)
     lh, bl = fnt["line_height"], fnt["base_line"]
     width = max(sum(glyphs.get(ord(c), (lh // 2,))[0] for c in t) for t in texts) + 8
@@ -557,7 +625,7 @@ def main():
     p.add_argument("--app", help="app.json from sdk/build.py to inject")
     v = sub.add_parser("preview", help="render text with a firmware font to PNG")
     v.add_argument("firmware")
-    v.add_argument("font", help=f"font name from the workdir, e.g. {UI_FONT}")
+    v.add_argument("font", help="font name from the workdir, e.g. font_464b0")
     v.add_argument("output")
     v.add_argument("text", nargs="+", help="one argument per line")
     a = ap.parse_args()

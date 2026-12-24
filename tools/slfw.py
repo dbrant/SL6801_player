@@ -62,9 +62,36 @@ class Image:
                     entry=self.u32(o + 0x14), ram_size=self.u32(o + 0x18), ram_crc=self.u32(o + 0x1C),
                     ram_src=o + self.u32(o))
 
+    def data_segment(self):
+        """Return (flash offset, RAM start, RAM end) of the app's .data load image.
+
+        The startup code in the RAM block copies it, using four consecutive literals: the RAM
+        block's flash offset, .data start, .data end, and the load image's offset from the first.
+        """
+        f, firm = self.firm_header(), self.part("FIRM")
+        src, end = f["ram_src"], firm["off"] + firm["size"]
+        found = set()
+        for o in range(src, src + f["ram_size"] - 15, 4):
+            base, start, stop, delta = struct.unpack_from("<4I", self.data, o)
+            if base == src and 0x800000 <= start < stop < 0x880000 and src + delta + stop - start <= end:
+                found.add((src + delta, start, stop))
+        if len(found) != 1:
+            raise ValueError(f"expected one .data copy in the startup code, found {len(found)}")
+        return found.pop()
+
+    def free_area(self):
+        """Return (start, end) of the unused flash between the last partition and PSMP."""
+        last = max(p["off"] + p["size"] for p in self.partitions() if p["name"] != "PSMP")
+        return (last + 0xFFF) // 0x1000 * 0x1000, self.part("PSMP")["off"]
+
     def tone_files(self):
-        """TONE: u32 size + name per entry (0x24 bytes each?), data starts at +0x400."""
-        p = self.part("TONE")
+        """TONE: u32 size + name per entry (0x24 bytes each?), data starts at +0x400.
+
+        Some firmwares have no TONE partition.
+        """
+        p = next((p for p in self.partitions() if p["name"] == "TONE"), None)
+        if p is None:
+            return []
         size = self.u32(p["off"])
         name = bytes(self.data[p["off"] + 4:p["off"] + 0x24]).split(b"\0")[0].decode()
         return [(name, p["off"] + 0x400, size)]
@@ -98,8 +125,11 @@ def cmd_info(img):
     calc = crc16(img.data[f["ram_src"]:f["ram_src"] + f["ram_size"]])
     print(f"FIRM: RAM block {f['ram_size']:#x} bytes -> {f['ram_load']:#x}, entry {f['entry']:#x}, "
           f"crc {f['ram_crc']:#06x} calc {calc:#06x}; rest runs in place at 0xC00000 + flash offset")
+    off, start, end = img.data_segment()
+    print(f"FIRM .data: flash {off:#x}-{off + end - start:#x} -> {start:#x}-{end:#x}")
     for name, off, size in img.tone_files():
         print(f"TONE file {name!r} at {off:#x} size {size:#x}")
+    print("free: {:#x}-{:#x}".format(*img.free_area()))
 
 
 def cmd_extract(img, outdir):

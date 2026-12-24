@@ -145,6 +145,32 @@ flash ranges and the command to flash the result.
 `slfw.py <image> info` prints the layout and verifies all checksums; `slfw.py <image> extract <dir>`
 writes the partitions; `slfw.py <image> fixcrc <out>` recomputes the checksums.
 
+#### Other firmware builds
+
+`slfw.py` and `assets.py` also handle dumps from similar players. Give each dump its own work
+directory. Instead of fixed addresses, they look for:
+- **`.data`**: the startup code's copy literals in the FIRM RAM block (RAM block's flash offset,
+  `.data` start, `.data` end, load image offset from the first).
+- **UI strings**: an array of evenly spaced pointers to the per-language tables. The spacing gives
+  the number of strings and the array length the number of languages.
+- **"sl" fonts**: font descriptors whose code list starts at `range_start` itself. The UI font is the
+  one with most of the characters used in the strings.
+- **Free flash**: from the last partition to `PSMP`.
+
+| Dump | Strings | Images | "sl" fonts | Free flash |
+|---|---|---|---|---|
+| `firmware_2M.bin` (the original) | 219 x 10 languages | 15 | 9 | from `0x186000` |
+| `firmware_other_2M.bin` (same version string, adds zh and ru, drops ja, pl and ro) | 216 x 9 | 8 | 9 | from `0x1A4000` |
+
+Repacked images of other builds have only been checked on the PC, not on a device. Everything else
+in this repo (the SDK and its apps, `xref.py`, the Ghidra scripts and the addresses in
+[Reference](#reference)) is for the original build only. `pack --app` stops with an error on other
+builds.
+
+In `firmware_other_2M.bin` the UI font (`font_46490`) has 7099 glyphs, but its descriptor says 7023, so
+the player never finds the last 76 (U+9E93 and up, including 黄, 黑 and full-width punctuation). The
+tools use the declared count, as the player does.
+
 ### Building apps
 
 ```sh
