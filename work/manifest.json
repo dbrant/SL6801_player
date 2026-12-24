@@ -1,5 +1,5 @@
 {
- "firmware": "E:\\Desktop\\mp3player\\firmware_2M.bin",
+ "firmware": "firmware_2M.bin",
  "firmware_sha256": "bc666162e0877ffb54fe16d02aac0ccf066e9e199d8e46b2b6bf55ca527fd694",
  "images": {
   "img_9d1e8_50x50": {

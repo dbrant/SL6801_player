@@ -68,7 +68,7 @@ The environment is Windows with Git Bash; paths below are the ones used here.
 | Need | Used here |
 |---|---|
 | Python 3 venv in `.venv` with Pillow (`ziglang` optional) | `python -m venv .venv` then `.venv/Scripts/python -m pip install -r requirements.txt` |
-| Arm GCC | xPack arm-none-eabi-gcc 15.2.1 in `C:/Tools/arm-gnu-toolchain` (or set `ARM_GCC_BIN` to its `bin`) |
+| Arm GCC | xPack arm-none-eabi-gcc 15.2.1 in `C:/Tools/arm-gnu-toolchain` (or on `PATH`, or set `ARM_GCC_BIN` to its `bin`) |
 | Flasher | `smartlink_flash/smtlink_dump.exe`, built in MSYS2 (see [Windows flashing setup](#windows-flashing-setup)) |
 | USB driver | WinUSB for `301A:2800`, installed with Zadig |
 | Ghidra (optional) | `C:/Tools/ghidra` (or `GHIDRA_HOME`), JDK via `JAVA_HOME` |

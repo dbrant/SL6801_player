@@ -337,7 +337,7 @@ def cmd_unpack(fw, work):
     lay = Layout(d)
     for sub in ("images", "fonts", "tone"):
         os.makedirs(os.path.join(work, sub), exist_ok=True)
-    manifest = dict(firmware=os.path.abspath(fw), firmware_sha256=hashlib.sha256(d).hexdigest(),
+    manifest = dict(firmware=os.path.basename(fw), firmware_sha256=hashlib.sha256(d).hexdigest(),
                     images={}, fonts={}, tone={})
 
     for r in find_images(d):
@@ -455,7 +455,7 @@ def apply_app(d, orig, app_json, free_start, free_end, log):
     from xref import decode_bl
     with open(app_json) as f:
         app = json.load(f)
-    code = open(app["bin"], "rb").read()
+    code = open(os.path.join(os.path.dirname(app_json), app["bin"]), "rb").read()
     off = int(app["flash_offset"], 16)
     if off < free_start or off + len(code) > free_end:
         raise SystemExit(f"app at {off:#x}+{len(code):#x} is outside the free area {free_start:#x}-{free_end:#x}")

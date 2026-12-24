@@ -1,18 +1,19 @@
 """Build injectable apps into one image.
 
 Usage: build.py [--zig] [-o OUT] <app dir>...   e.g. build.py sdk/apps/flutter sdk/apps/mp3tris
-Uses arm-none-eabi-gcc (ARM_GCC_BIN, default C:/Tools/arm-gnu-toolchain/bin), or zig cc from the
-ziglang pip package with --zig. Compiles each <app dir>/*.c plus sdk/src/*.c and links them into one
-image; the APP menu lists the apps' FW_MENU_ITEM rows in the order the apps are given. Each
+Uses arm-none-eabi-gcc (in ARM_GCC_BIN, default C:/Tools/arm-gnu-toolchain/bin, else on PATH), or zig cc
+from the ziglang pip package with --zig. Compiles each <app dir>/*.c plus sdk/src/*.c and links them
+into one image; the APP menu lists the apps' FW_MENU_ITEM rows in the order the apps are given. Each
 <app dir>/assets/X.png becomes a header X.h (visible to that app only) with an lv_img_dsc_t named img_X.
 
 Outputs OUT (default sdk/build): app.elf, app.bin, app.json (and app.map, app.lst with gcc). app.json
-is what `assets.py pack --app` reads: load address, flash offset and the BL patches pointing firmware
-call sites at app symbols. Patches come from sdk/patches.json plus each app's optional patches.json,
-as [{"bl_at": "0x...", "target": "symbol", "expect": "0x..."}].
+is what `assets.py pack --app` reads: app.bin's path relative to app.json, load address, flash offset
+and the BL patches pointing firmware call sites at app symbols. Patches come from sdk/patches.json
+plus each app's optional patches.json, as [{"bl_at": "0x...", "target": "symbol", "expect": "0x..."}].
 """
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -21,6 +22,8 @@ SDK = os.path.dirname(os.path.abspath(__file__))
 FLASH = 0xC00000
 BASE = 0x00DD0000
 GCC_BIN = os.environ.get("ARM_GCC_BIN", "C:/Tools/arm-gnu-toolchain/bin")
+if not os.path.isdir(GCC_BIN):
+    GCC_BIN = os.path.dirname(shutil.which("arm-none-eabi-gcc") or GCC_BIN + "/")
 
 COMMON = ["-mthumb", "-Os", "-std=c11", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
           "-g", "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra",
@@ -144,7 +147,7 @@ def main():
             raise SystemExit(f"symbol {p['target']} not found")
         resolved.append(dict(bl_at=p["bl_at"], target=f"{syms[p['target']] & ~1:#x}", symbol=p["target"],
                              expect=p.get("expect")))
-    info = dict(bin=binf, load=f"{BASE:#x}", flash_offset=f"{BASE - FLASH:#x}",
+    info = dict(bin=os.path.basename(binf), load=f"{BASE:#x}", flash_offset=f"{BASE - FLASH:#x}",
                 size=os.path.getsize(binf), patches=resolved)
     with open(os.path.join(out, "app.json"), "w") as f:
         json.dump(info, f, indent=1)
